@@ -1,5 +1,5 @@
 #include "webui.h"
-#include "httpdl.h"
+#include "download.h"
 #include "xzimg.h"
 #include "utils.h"
 #include "images_manifest.h"
@@ -376,17 +376,16 @@ static void chomp_xz(char *s) {
 
 /* Render the official-OS-image download table from the embedded manifest. */
 static void render_manifest(int fd, const char *upload_dir) {
+  (void)upload_dir;
   send_str(fd, "<h2>Official OS images (download)</h2>"
-               "<p class=sub>Download the .img (or .img.xz from R2) and store the "
-               ".img where you want (USB dir, /mnt/ext1 M.2 folder, or PS5 "
-               "internal SSD folder). Then transfer the .img to the PS5 via "
-               "FTP port 21. The boot files "
-               "(bzImage, initrd.img, cmdline.txt, vram.txt) come from the "
-               "matching *-boot.tar.gz release asset; the loader derives "
-               "cmdline (root label) and VRAM from the selected .img.</p>"
+               "<p class=sub>Download the OS image straight onto the PS5 "
+               "(stored under " DL_DIR ", persists across reboots). "
+               "The payload fetches the .img.xz, verifies its SHA-256, and "
+               "decompresses it to a raw bootable .img. Progress can be "
+               "polled at /dlprogress.</p>"
                "<table>"
                "<tr><td>Distro</td><td class=num>.img.xz</td>"
-               "<td>Download (R2) to this dir</td></tr>");
+               "<td>Download to PS5</td></tr>");
   for (size_t i = 0; i < images_manifest_count; i++) {
     char esc_name[256], esc_url[512], esc_file[256];
     html_escape(images_manifest[i].name, esc_name, sizeof(esc_name));
@@ -403,14 +402,6 @@ static void render_manifest(int fd, const char *upload_dir) {
                "<input type=hidden name=url value='");
     send_str(fd, esc_url);
     send_str(fd, "'>"
-               "<input type=hidden name=parts value='");
-    char parts_str[16];
-    snprintf(parts_str, sizeof(parts_str), "%d", images_manifest[i].parts);
-    send_str(fd, parts_str);
-    send_str(fd, "'>"
-               "<input type=text name=dir value='");
-    send_str(fd, upload_dir);
-    send_str(fd, "' placeholder='/mnt/usb0/' size=80>"
                "<button class='btn' type=submit>Download here</button>"
                "</form></td></tr>");
   }
@@ -1080,6 +1071,9 @@ int webui_run(struct webui_settings *s, int port, int timeout_sec) {
         send_plain(cfd, 500, "Upload failed.");
       close(cfd);
     } else if (!strcmp(method, "POST") && !strcmp(reqpath, "/download")) {
+      /* New-style download: single URL -> persistent /data/ download with
+       * SHA-256 verification and resume, then optional XZ decode to raw
+       * .img (abrocoma/PS5-Linux-Flasher pattern). */
       char clen_str[32] = {0};
       int clen = 0;
       if (header_get(req, "Content-Length", clen_str, sizeof(clen_str)))
@@ -1087,99 +1081,92 @@ int webui_run(struct webui_settings *s, int port, int timeout_sec) {
       read_body(cfd, req, total, clen);
       char *body = strstr(req, "\r\n\r\n");
       body = body ? body + 4 : req + total;
-      char url[2048] = {0}, dir[1024] = {0}, parts_str[32] = {0};
+      char url[2048] = {0};
+      char parts_str[32] = {0};
       form_get(body, "url", url, sizeof(url));
-      form_get(body, "dir", dir, sizeof(dir));
       form_get(body, "parts", parts_str, sizeof(parts_str));
-      if (!dir[0])
-        snprintf(dir, sizeof(dir), "%s", s->upload_dir);
       url_decode(url);
-      url_decode(dir);
-      int nparts = 1;
-      if (parts_str[0]) {
-        nparts = atoi(parts_str);
-        if (nparts < 1) nparts = 1;
-      }
-      if (url[0]) {
-        char out[2048];
-        const char *fn = strrchr(url, '/');
-        char fname[256];
-        snprintf(fname, sizeof(fname), "%s", fn ? fn : "downloaded");
-        /* The manifest provides the number of parts via the form field.
-         * Build URLs for all parts and decompress XZ in-payload to produce
-         * a raw bootable .img. */
-        char stem[512];
-        snprintf(stem, sizeof(stem), "%s", fname);
-        /* Strip .img.xz to get the stem */
-        {
-          char *p = strstr(stem, ".img.xz");
-          if (p) *p = '\0';
-        }
-        /* stem is now e.g. "ps5-ubuntu2604-os" */
-        char base_url[1024];
-        snprintf(base_url, sizeof(base_url),
-                 "https://github.com/TheRealRexo/PS5-Linux-Loader/releases/download/v1.0.0");
-        snprintf(out, sizeof(out), "%s%s%s.img", dir,
-                 (dir[strlen(dir)-1] == '/') ? "" : "/", stem);
-        /* Build part URLs, download all parts, then decompress in-payload
-         * to a raw bootable .img so "Download here" ends in a ready-to-boot
-         * image, not .img.xz. */
-        char *part_urls[16];
-        char *part_paths[16] = {0};
-        for (int i = 0; i < nparts; i++) {
-          char part_path[512];
-          if (i == 0) {
-            snprintf(part_path, sizeof(part_path), "%s.img.xz", stem);
-          } else {
-            snprintf(part_path, sizeof(part_path), "%s.img.xz.part%d", stem, i + 1);
-          }
-          part_urls[i] = malloc(strlen(base_url) + strlen(part_path) + 2);
-          snprintf(part_urls[i], strlen(base_url) + strlen(part_path) + 2,
-                   "%s/%s", base_url, part_path);
-        }
-        if (http_download_parts((const char *const *)part_urls, nparts,
-                                part_paths) == 0) {
-          int img_fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-          if (img_fd < 0) {
-            notify("download: cannot create raw .img at %s\n", out);
-          } else {
-            uint64_t img_bytes = 0;
-            int rc = xzimg_decode((const char *const *)part_paths, nparts,
-                                  img_fd, &img_bytes, NULL, NULL);
-            close(img_fd);
-            if (rc != 0) {
-              unlink(out);
-              notify("download: XZ decode failed (%llu bytes)\n",
-                     (unsigned long long)img_bytes);
-            } else {
-              notify("Downloaded + decompressed %llu raw bytes to %s\n",
-                     (unsigned long long)img_bytes, out);
-              send_plain(cfd, 200,
-                "Download complete. You can close this tab.");
-              for (int i = 0; i < nparts; i++) {
-                if (part_paths[i]) {
-                  unlink(part_paths[i]);
-                  free(part_paths[i]);
-                }
-                free(part_urls[i]);
-              }
-              goto done_download;
-            }
-          }
-        }
-        /* Fall through to error: clean up any remaining parts */
-        for (int i = 0; i < nparts; i++) {
-          if (part_paths[i]) {
-            unlink(part_paths[i]);
-            free(part_paths[i]);
-          }
-          free(part_urls[i]);
-        }
-        send_plain(cfd, 500, "Download failed.");
-      } else {
+      if (!url[0]) {
         send_plain(cfd, 400, "Missing url.");
+        goto done_download;
       }
+      /* Prevent overlapping downloads. */
+      if (dl.state == DL_RUNNING) {
+        send_plain(cfd, 409, "A download is already running.");
+        goto done_download;
+      }
+      /* Determine the target name from the URL. */
+      char fname[256];
+      if (dl_name_from_url(url, fname, sizeof(fname)) != 0) {
+        send_plain(cfd, 400, "URL must point at an .img, .iso, .img.xz or "
+                             ".iso.xz file.");
+        goto done_download;
+      }
+      snprintf(dl.path, sizeof(dl.path), "%s/%s", DL_DIR, fname);
+      snprintf(dl.url, sizeof(dl.url), "%s", url);
+      dl.cancel = 0;
+      dl_run();
+      if (dl.state != DL_DONE) {
+        char err[512];
+        snprintf(err, sizeof(err), "Download failed: %s", dl.msg);
+        send_plain(cfd, 500, err);
+        goto done_download;
+      }
+      /* If the downloaded file is a compressed image (.img.xz / .iso.xz),
+       * decompress it in-payload to a raw bootable .img so "Download here"
+       * ends in a ready-to-boot image, not an .xz archive. */
+      char raw_out[1100];
+      int is_xz = 0;
+      {
+        size_t l = strlen(dl.path);
+        if (l > 7 &&
+            (strcasecmp(dl.path + l - 7, ".img.xz") == 0 ||
+             strcasecmp(dl.path + l - 7, ".iso.xz") == 0))
+          is_xz = 1;
+      }
+      if (is_xz) {
+        snprintf(raw_out, sizeof(raw_out), "%s", dl.path);
+        {
+          char *p = strstr(raw_out, ".img.xz");
+          if (!p)
+            p = strstr(raw_out, ".iso.xz");
+          if (p)
+            *p = '\0';
+        }
+        /* Append the correct raw extension. */
+        if (strstr(dl.path, ".img.xz"))
+          strcat(raw_out, ".img");
+        else
+          strcat(raw_out, ".iso");
+        int img_fd = open(raw_out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (img_fd < 0) {
+          char err[512];
+          snprintf(err, sizeof(err), "Cannot create raw image: %s",
+                   strerror(errno));
+          send_plain(cfd, 500, err);
+          goto done_download;
+        }
+        const char *part_paths[1] = {dl.path};
+        uint64_t img_bytes = 0;
+        int rc = xzimg_decode(part_paths, 1, img_fd, &img_bytes, NULL, NULL);
+        close(img_fd);
+        if (rc != 0) {
+          unlink(raw_out);
+          char err[512];
+          snprintf(err, sizeof(err), "XZ decode failed (%llu bytes)",
+                   (unsigned long long)img_bytes);
+          send_plain(cfd, 500, err);
+          goto done_download;
+        }
+      }
+      send_plain(cfd, 200,
+                 "Download complete. Image saved to "
+                 DL_DIR " and ready to boot.");
       goto done_download;
+    } else if (!strcmp(method, "GET") && !strcmp(reqpath, "/dlprogress")) {
+      char json[2048];
+      dl_json(json, sizeof(json));
+      send_plain(cfd, 200, json);
 done_download:
       close(cfd);
     } else {
