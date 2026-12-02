@@ -358,22 +358,6 @@ static char *build_image_list(const struct webui_settings *s) {
   return html;
 }
 
-/* Strip a trailing ".xz" (case-insensitive) in place; keeps the file stem. */
-static void chomp_xz(char *s) {
-  size_t n = strlen(s);
-  if (n < 4)
-    return;
-  char c1 = s[n - 3], c2 = s[n - 2], c3 = s[n - 1];
-  if (c1 >= 'A' && c1 <= 'Z')
-    c1 += 32;
-  if (c2 >= 'A' && c2 <= 'Z')
-    c2 += 32;
-  if (c3 >= 'A' && c3 <= 'Z')
-    c3 += 32;
-  if (c1 == '.' && c2 == 'x' && c3 == 'z')
-    s[n - 3] = 0;
-}
-
 /* Render the official-OS-image download table from the embedded manifest. */
 static void render_manifest(int fd, const char *upload_dir) {
   (void)upload_dir;

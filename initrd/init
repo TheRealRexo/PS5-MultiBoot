@@ -121,7 +121,17 @@ while [ "$n" -lt 30 ] && [ "$found" -eq 0 ]; do
 done
 
 # enum fail: hang (black screen), else hand to systemd
-[ "$saw_disk" -eq 0 ] && exec sleep 99999
+if [ "$saw_disk" -eq 0 ] && [ -z "$IMG" ]; then
+    exec sleep 99999
+fi
+
+# If the user requested a specific image via ps5.image= and the file exists
+# at that exact path (e.g. /data/PS5-MultiBoot/downloads/xxx.img), use it
+# directly instead of hunting for it on a removable block device.
+if [ -z "$IMG" ] && [ -n "$WANT" ] && [ -f "$WANT" ]; then
+    IMG="$WANT"
+    log "FOUND explicit image: $IMG"
+fi
 
 LOOP=""
 if [ -n "$IMG" ]; then
